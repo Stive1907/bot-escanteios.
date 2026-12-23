@@ -1,0 +1,47 @@
+name: Testar Telegram
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-telegram:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enviar mensagem de teste
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+          chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+          if not token or not chat_id:
+              print("Faltam TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID nos Secrets.")
+              sys.exit(1)
+
+          payload = json.dumps({
+              "chat_id": chat_id,
+              "text": "✅ Teste do Bot Escanteios: o Telegram está funcionando!",
+          }).encode("utf-8")
+          request = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=15) as response:
+                  result = json.load(response)
+          except Exception as exc:
+              print(f"Erro ao enviar para o Telegram: {exc}")
+              sys.exit(1)
+
+          if not result.get("ok"):
+              print("O Telegram recusou a mensagem de teste.")
+              sys.exit(1)
+          print("[OK] Mensagem de teste enviada para o Telegram.")
+          PY
