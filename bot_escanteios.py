@@ -1,17 +1,27 @@
 import os
 import json
+import sys
+
 import requests
 
 # ================= CONFIGURAÇÃO =================
 FOOTBALL_API_KEY = os.getenv("FOOTBALL_API_KEY", "")
-FOOTBALL_BASE_URL = "https://5dollarfootballapi.com"
-ENDPOINT_PATH = "/v1/fixtures"
+# Base correta da 5DollarFootballAPI (o subdomínio "api." é obrigatório).
+FOOTBALL_BASE_URL = "https://api.5dollarfootballapi.com/v1"
+ENDPOINT_PATH = "/fixtures"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# 5 ligas europeias: Premier League (39), La Liga (140), Bundesliga (78), Serie A (135), Ligue 1 (61)
-LEAGUE_IDS_FILTER = {39, 140, 78, 135, 61}
+# 5 ligas europeias, filtradas pelo nome retornado por esta API.
+# (Os IDs numéricos de outra API, como 39/140/78/135/61, não valem aqui.)
+LEAGUE_NAMES_FILTER = {
+    "premier league",
+    "la liga",
+    "bundesliga",
+    "serie a",
+    "ligue 1",
+}
 
 # Regras do 1º Tempo
 HT_MIN_MINUTE = 34
@@ -50,94 +60,137 @@ def send_telegram(text):
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
-        "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
     r = requests.post(url, json=payload, timeout=15)
     r.raise_for_status()
 
 
-def extract_stat_pair(fixture, keys):
-    stats = fixture.get("statistics") or fixture.get("stats") or {}
-    if isinstance(stats, dict):
-        for k in keys:
-            val = stats.get(k)
-            if isinstance(val, dict):
-                h, a = val.get("home"), val.get("away")
-                if isinstance(h, (int, float)) and isinstance(a, (int, float)):
-                    return int(h), int(a)
+def pair_from(container, key):
+    """Lê um par {"home": x, "away": y} de um dicionário da API."""
+    if not isinstance(container, dict):
+        return None, None
+    val = container.get(key)
+    if isinstance(val, dict):
+        h, a = val.get("home"), val.get("away")
+        if isinstance(h, (int, float)) and isinstance(a, (int, float)):
+            return h, a
     return None, None
 
 
-def extract_fixtures(data):
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("data", "fixtures", "response", "matches"):
-            if isinstance(data.get(key), list):
-                return data[key]
-    return []
+def parse_minute(match):
+    """Nesta API o minuto vem em status_code (ex.: "67", "half", "full")."""
+    raw = match.get("status_code")
+    if raw is None:
+        raw = match.get("minute") or match.get("elapsed")
+    try:
+        return int(str(raw).strip().rstrip("'"))
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_live_fixtures(headers):
+    fixtures = []
+    page = 1
+    while True:
+        resp = requests.get(
+            f"{FOOTBALL_BASE_URL}{ENDPOINT_PATH}",
+            headers=headers,
+            params={
+                "status": "live",
+                "include": "stats",
+                "per_page": 50,
+                "page": page,
+            },
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            # Falha de verdade: o Actions precisa ficar vermelho, não verde.
+            print(f"[ERRO API] HTTP {resp.status_code} -> {resp.text[:300]}")
+            sys.exit(1)
+
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(data, list):
+            print(f"[ERRO API] Resposta inesperada: {str(payload)[:300]}")
+            sys.exit(1)
+
+        fixtures.extend(data)
+        pagination = payload.get("pagination") or {}
+        if not pagination.get("has_more"):
+            return fixtures
+        page += 1
 
 
 def run():
-    if not FOOTBALL_API_KEY or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Faltam chaves de ambiente (Secrets).")
-        return
+    missing = [
+        name
+        for name, value in (
+            ("FOOTBALL_API_KEY", FOOTBALL_API_KEY),
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
+            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
+        )
+        if not value
+    ]
+    if missing:
+        print(f"Faltam Secrets no GitHub: {', '.join(missing)}")
+        sys.exit(1)
 
-    headers = {
-        "Authorization": f"Bearer {FOOTBALL_API_KEY}",
-        "X-API-Key": FOOTBALL_API_KEY,
-    }
-    resp = requests.get(
-        f"{FOOTBALL_BASE_URL}{ENDPOINT_PATH}",
-        headers=headers,
-        params={"status": "live", "include": "stats"},
-        timeout=20,
-    )
-    if resp.status_code != 200:
-        print(f"[ERRO API] HTTP {resp.status_code} -> {resp.text[:300]}")
-        return
-
-    raw_json = resp.json()
-    fixtures = extract_fixtures(raw_json)
-    if not fixtures:
-        print("[OK] Nenhum jogo ao vivo.")
-        return
+    headers = {"Authorization": f"Bearer {FOOTBALL_API_KEY}"}
+    fixtures = fetch_live_fixtures(headers)
 
     sent_alerts = set(load_json(STATE_FILE, []))
     history = load_json(HISTORY_FILE, {})
     alerts_sent = 0
+    checked = 0
 
     for match in fixtures:
         league = match.get("league") or {}
-        league_id = league.get("id") if isinstance(league, dict) else match.get("league_id")
-        if LEAGUE_IDS_FILTER and league_id not in LEAGUE_IDS_FILTER:
+        league_name = league.get("name", "Liga") if isinstance(league, dict) else "Liga"
+        if league_name.strip().lower() not in LEAGUE_NAMES_FILTER:
             continue
 
-        minute = int(match.get("minute") or match.get("elapsed") or 0)
-        fixture_id = str(match.get("id") or match.get("fixture_id") or "")
+        minute = parse_minute(match)
+        if minute is None:
+            continue
+        fixture_id = str(match.get("id") or "")
+        if not fixture_id:
+            continue
 
         in_ht = HT_MIN_MINUTE <= minute <= HT_MAX_MINUTE
         in_ft = FT_MIN_MINUTE <= minute <= FT_MAX_MINUTE
         if not (in_ht or in_ft):
             continue
+        checked += 1
 
-        hc, ac = extract_stat_pair(match, ["corners", "corner_kicks", "total_corners"])
-        hs, as_ = extract_stat_pair(match, ["shots_on_target", "shots_on_goal", "on_target"])
-        h_shots, a_shots = extract_stat_pair(match, ["shots", "total_shots"])
-        h_poss, a_poss = extract_stat_pair(match, ["possession"])
-        h_da, a_da = extract_stat_pair(match, ["dangerous_attacks", "attacks_dangerous"])
+        # Escanteios vêm direto no jogo; o restante, em "statistics".
+        hc, ac = pair_from(match, "corners")
+        stats = match.get("statistics") or {}
+        hs, as_ = pair_from(stats, "shots_on_target")
+        h_off, a_off = pair_from(stats, "shots_off_target")
+        h_poss, a_poss = pair_from(stats, "possession")
+        h_da, a_da = pair_from(stats, "dangerous_attacks")
 
         if hc is None or ac is None or hs is None or as_ is None:
+            print(f"[AVISO] Jogo {fixture_id} sem escanteios/chutes ao gol ainda.")
             continue
+
+        hc, ac, hs, as_ = int(hc), int(ac), int(hs), int(as_)
+        h_shots = int(hs + h_off) if h_off is not None else None
+        a_shots = int(as_ + a_off) if a_off is not None else None
 
         total_corners = hc + ac
         total_shots_on_target = hs + as_
 
         prev = history.get(fixture_id, {})
-        delta_corners = (total_corners - prev["corners"]) if "corners" in prev else 0
-        delta_shots = ((h_shots or 0) + (a_shots or 0) - prev["shots"]) if "shots" in prev else 0
-        delta_da = ((h_da or 0) + (a_da or 0) - prev["da"]) if "da" in prev else 0
+        has_prev = "corners" in prev
+        delta_corners = total_corners - prev["corners"] if has_prev else 0
+        delta_shots = (
+            (h_shots or 0) + (a_shots or 0) - prev.get("shots", 0) if has_prev else 0
+        )
+        delta_da = (
+            (h_da or 0) + (a_da or 0) - prev.get("da", 0) if has_prev else 0
+        )
 
         history[fixture_id] = {
             "corners": total_corners,
@@ -148,34 +201,54 @@ def run():
         if in_ht:
             header = "🚨 Janela 34-40' — pressão de escanteios no 1º tempo"
             alert_key = f"{fixture_id}_HT"
-            match_ok = total_corners >= HT_MIN_CORNERS and total_shots_on_target >= HT_MIN_SHOTS_ON_TARGET
+            match_ok = (
+                total_corners >= HT_MIN_CORNERS
+                and total_shots_on_target >= HT_MIN_SHOTS_ON_TARGET
+            )
         else:
             header = "🚨 Janela 77-87' — pressão de escanteios no fim do jogo"
             alert_key = f"{fixture_id}_FT"
-            match_ok = total_corners >= FT_MIN_CORNERS and total_shots_on_target >= FT_MIN_SHOTS_ON_TARGET
+            match_ok = (
+                total_corners >= FT_MIN_CORNERS
+                and total_shots_on_target >= FT_MIN_SHOTS_ON_TARGET
+            )
 
         if match_ok and alert_key not in sent_alerts:
-            home_obj = match.get("home_team") or match.get("home")
-            away_obj = match.get("away_team") or match.get("away")
-            home_name = home_obj.get("name", "Casa") if isinstance(home_obj, dict) else (match.get("home_name") or "Casa")
-            away_name = away_obj.get("name", "Fora") if isinstance(away_obj, dict) else (match.get("away_name") or "Fora")
-            league_name = league.get("name") if isinstance(league, dict) else (match.get("league_name") or "Liga")
+            teams = match.get("teams") or {}
+            home_name = (teams.get("home") or {}).get("name", "Casa")
+            away_name = (teams.get("away") or {}).get("name", "Fora")
+            goals = match.get("goals") or {}
+            hg = goals.get("home") if goals.get("home") is not None else "?"
+            ag = goals.get("away") if goals.get("away") is not None else "?"
 
-            score = match.get("score") or {}
-            hg = score.get("home", match.get("goals_home", "?"))
-            ag = score.get("away", match.get("goals_away", "?"))
-
-            poss_line = f"Posse: {h_poss}% x {a_poss}%\n" if h_poss is not None and a_poss is not None else ""
-            shots_total_line = f" (total {h_shots} x {a_shots})" if h_shots is not None and a_shots is not None else ""
+            poss_line = (
+                f"Posse: {int(h_poss)}% x {int(a_poss)}%\n"
+                if h_poss is not None and a_poss is not None
+                else ""
+            )
+            shots_total_line = (
+                f" (total {h_shots} x {a_shots})"
+                if h_shots is not None and a_shots is not None
+                else ""
+            )
 
             if h_da is not None and a_da is not None and minute > 0:
                 rate_h = round(h_da / minute, 1)
                 rate_a = round(a_da / minute, 1)
-                da_line = f"Ataques perigosos: {h_da} x {a_da} ({rate_h}/min x {rate_a}/min)\n"
+                da_line = (
+                    f"Ataques perigosos: {int(h_da)} x {int(a_da)} "
+                    f"({rate_h}/min x {rate_a}/min)\n"
+                )
             else:
                 da_line = ""
 
-            delta_line = f"Últimos ciclos: +{max(0, delta_corners)} escanteios, +{max(0, delta_da)} ataques perigosos, +{max(0, delta_shots)} chutes\n"
+            delta_line = (
+                f"Últimos ciclos: +{max(0, delta_corners)} escanteios, "
+                f"+{max(0, int(delta_da))} ataques perigosos, "
+                f"+{max(0, delta_shots)} chutes\n"
+                if has_prev
+                else ""
+            )
 
             msg = (
                 f"{header}\n\n"
@@ -184,17 +257,25 @@ def run():
                 f"{poss_line}"
                 f"Chutes ao gol: {hs} x {as_}{shots_total_line}\n"
                 f"{da_line}"
-                f"{delta_line}\n"
-                f"Football data by 5DollarFootballAPI"
+                f"{delta_line}"
+                f"\nFootball data by 5DollarFootballAPI"
             )
 
-            send_telegram(msg)
+            try:
+                send_telegram(msg)
+            except requests.RequestException as exc:
+                # Não marca como enviado: tenta de novo no próximo ciclo.
+                print(f"[ERRO TELEGRAM] Jogo {fixture_id}: {exc}")
+                continue
             sent_alerts.add(alert_key)
             alerts_sent += 1
 
-    save_json(STATE_FILE, sorted(list(sent_alerts)))
+    save_json(STATE_FILE, sorted(sent_alerts))
     save_json(HISTORY_FILE, history)
-    print(f"[OK] Ciclo concluído. Alertas enviados: {alerts_sent}")
+    print(
+        f"[OK] Ciclo concluído. Jogos ao vivo: {len(fixtures)}, "
+        f"nas janelas: {checked}, alertas enviados: {alerts_sent}"
+    )
 
 
 if __name__ == "__main__":
