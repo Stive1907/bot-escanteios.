@@ -1,6 +1,7 @@
 import os
 import json
 import sys
+import time
 
 import requests
 
@@ -37,6 +38,15 @@ FT_MIN_SHOTS_ON_TARGET = 8
 
 STATE_FILE = "alertas_enviados.json"
 HISTORY_FILE = "historico_jogos.json"
+
+# Checagem rápida: o workflow roda a cada 5 minutos, mas quando um jogo
+# está perto ou dentro de uma janela de alerta, o bot checa a cada
+# 1 minuto até a janela fechar ou o alerta sair. Fora das janelas,
+# ele não gasta consultas extras da API.
+FAST_POLL_SECONDS = 60
+MAX_POLLS_PER_RUN = 20
+HT_FAST_FROM_MINUTE = 32
+FT_FAST_FROM_MINUTE = 75
 # ================================================
 
 
@@ -89,6 +99,14 @@ def parse_minute(match):
         return None
 
 
+class ApiError(Exception):
+    pass
+
+
+class RateLimited(ApiError):
+    pass
+
+
 def fetch_live_fixtures(headers):
     fixtures = []
     page = 1
@@ -104,16 +122,16 @@ def fetch_live_fixtures(headers):
             },
             timeout=20,
         )
+        if resp.status_code == 429:
+            raise RateLimited("Limite de consultas da API atingido (HTTP 429).")
         if resp.status_code != 200:
             # Falha de verdade: o Actions precisa ficar vermelho, não verde.
-            print(f"[ERRO API] HTTP {resp.status_code} -> {resp.text[:300]}")
-            sys.exit(1)
+            raise ApiError(f"HTTP {resp.status_code} -> {resp.text[:300]}")
 
         payload = resp.json()
         data = payload.get("data") if isinstance(payload, dict) else payload
         if not isinstance(data, list):
-            print(f"[ERRO API] Resposta inesperada: {str(payload)[:300]}")
-            sys.exit(1)
+            raise ApiError(f"Resposta inesperada: {str(payload)[:300]}")
 
         fixtures.extend(data)
         pagination = payload.get("pagination") or {}
@@ -122,27 +140,12 @@ def fetch_live_fixtures(headers):
         page += 1
 
 
-def run():
-    missing = [
-        name
-        for name, value in (
-            ("FOOTBALL_API_KEY", FOOTBALL_API_KEY),
-            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
-            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
-        )
-        if not value
-    ]
-    if missing:
-        print(f"Faltam Secrets no GitHub: {', '.join(missing)}")
-        sys.exit(1)
-
-    headers = {"Authorization": f"Bearer {FOOTBALL_API_KEY}"}
+def check_once(headers, sent_alerts, history):
+    """Uma checagem completa. Retorna (jogos, nas janelas, alertas, checar de novo em 1 min?)."""
     fixtures = fetch_live_fixtures(headers)
-
-    sent_alerts = set(load_json(STATE_FILE, []))
-    history = load_json(HISTORY_FILE, {})
     alerts_sent = 0
     checked = 0
+    fast_candidates = set()
 
     for match in fixtures:
         league = match.get("league") or {}
@@ -156,6 +159,13 @@ def run():
         fixture_id = str(match.get("id") or "")
         if not fixture_id:
             continue
+
+        # Jogo perto ou dentro de uma janela, ainda sem alerta:
+        # vale checar de novo em 1 minuto em vez de esperar 5.
+        if HT_FAST_FROM_MINUTE <= minute <= HT_MAX_MINUTE and f"{fixture_id}_HT" not in sent_alerts:
+            fast_candidates.add(f"{fixture_id}_HT")
+        if FT_FAST_FROM_MINUTE <= minute <= FT_MAX_MINUTE and f"{fixture_id}_FT" not in sent_alerts:
+            fast_candidates.add(f"{fixture_id}_FT")
 
         in_ht = HT_MIN_MINUTE <= minute <= HT_MAX_MINUTE
         in_ft = FT_MIN_MINUTE <= minute <= FT_MAX_MINUTE
@@ -268,14 +278,66 @@ def run():
                 print(f"[ERRO TELEGRAM] Jogo {fixture_id}: {exc}")
                 continue
             sent_alerts.add(alert_key)
+            fast_candidates.discard(alert_key)
             alerts_sent += 1
 
     save_json(STATE_FILE, sorted(sent_alerts))
     save_json(HISTORY_FILE, history)
-    print(
-        f"[OK] Ciclo concluído. Jogos ao vivo: {len(fixtures)}, "
-        f"nas janelas: {checked}, alertas enviados: {alerts_sent}"
-    )
+    return len(fixtures), checked, alerts_sent, bool(fast_candidates)
+
+
+def run():
+    missing = [
+        name
+        for name, value in (
+            ("FOOTBALL_API_KEY", FOOTBALL_API_KEY),
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
+            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
+        )
+        if not value
+    ]
+    if missing:
+        print(f"Faltam Secrets no GitHub: {', '.join(missing)}")
+        sys.exit(1)
+
+    headers = {"Authorization": f"Bearer {FOOTBALL_API_KEY}"}
+    sent_alerts = set(load_json(STATE_FILE, []))
+    history = load_json(HISTORY_FILE, {})
+    total_alerts = 0
+
+    for poll in range(1, MAX_POLLS_PER_RUN + 1):
+        try:
+            fixtures_count, checked, alerts_sent, needs_fast_poll = check_once(
+                headers, sent_alerts, history
+            )
+        except RateLimited as exc:
+            # Sem consultas sobrando: salva o estado e encerra sem erro.
+            # A próxima execução agendada tenta de novo.
+            save_json(STATE_FILE, sorted(sent_alerts))
+            save_json(HISTORY_FILE, history)
+            print(f"[AVISO] {exc} Encerrando esta execução.")
+            break
+        except ApiError as exc:
+            save_json(STATE_FILE, sorted(sent_alerts))
+            save_json(HISTORY_FILE, history)
+            print(f"[ERRO API] {exc}")
+            sys.exit(1)
+
+        total_alerts += alerts_sent
+        print(
+            f"[OK] Checagem {poll}: jogos ao vivo: {fixtures_count}, "
+            f"nas janelas: {checked}, alertas enviados: {alerts_sent}"
+        )
+
+        if not needs_fast_poll:
+            break
+        if poll == MAX_POLLS_PER_RUN:
+            print("[OK] Limite de checagens rápidas desta execução atingido.")
+            break
+        print(f"[OK] Jogo em janela de alerta: nova checagem em {FAST_POLL_SECONDS}s.")
+        time.sleep(FAST_POLL_SECONDS)
+
+    print(f"[OK] Ciclo concluído. Alertas enviados no total: {total_alerts}")
 
 
 if __name__ == "__main__":
