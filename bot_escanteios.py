@@ -84,18 +84,22 @@ def run():
         print("Faltam chaves de ambiente (Secrets).")
         return
 
-    headers = {"Authorization": f"Bearer {FOOTBALL_API_KEY}"}
+    headers = {
+        "Authorization": f"Bearer {FOOTBALL_API_KEY}",
+        "X-API-Key": FOOTBALL_API_KEY,
+    }
     resp = requests.get(
         f"{FOOTBALL_BASE_URL}{ENDPOINT_PATH}",
         headers=headers,
-        params={"status": "live"},
+        params={"status": "live", "include": "stats"},
         timeout=20,
     )
     if resp.status_code != 200:
-        print(f"[ERRO API] HTTP {resp.status_code} -> {resp.text[:200]}")
+        print(f"[ERRO API] HTTP {resp.status_code} -> {resp.text[:300]}")
         return
 
-    fixtures = extract_fixtures(resp.json())
+    raw_json = resp.json()
+    fixtures = extract_fixtures(raw_json)
     if not fixtures:
         print("[OK] Nenhum jogo ao vivo.")
         return
@@ -151,8 +155,10 @@ def run():
             match_ok = total_corners >= FT_MIN_CORNERS and total_shots_on_target >= FT_MIN_SHOTS_ON_TARGET
 
         if match_ok and alert_key not in sent_alerts:
-            home_name = (match.get("home_team") or match.get("home") or {}).get("name", "Casa") if isinstance(match.get("home_team") or match.get("home"), dict) else (match.get("home_name") or "Casa")
-            away_name = (match.get("away_team") or match.get("away") or {}).get("name", "Fora") if isinstance(match.get("away_team") or match.get("away"), dict) else (match.get("away_name") or "Fora")
+            home_obj = match.get("home_team") or match.get("home")
+            away_obj = match.get("away_team") or match.get("away")
+            home_name = home_obj.get("name", "Casa") if isinstance(home_obj, dict) else (match.get("home_name") or "Casa")
+            away_name = away_obj.get("name", "Fora") if isinstance(away_obj, dict) else (match.get("away_name") or "Fora")
             league_name = league.get("name") if isinstance(league, dict) else (match.get("league_name") or "Liga")
 
             score = match.get("score") or {}
