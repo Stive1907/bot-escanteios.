@@ -7,6 +7,12 @@ on:
 permissions:
   contents: write
 
+# Evita duas execuções ao mesmo tempo (a checagem rápida pode passar
+# de 5 minutos): a próxima espera a atual terminar, sem duplicar alertas.
+concurrency:
+  group: bot-escanteios
+  cancel-in-progress: false
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
