@@ -16,12 +16,22 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # 5 ligas europeias, filtradas pelo nome retornado por esta API.
 # (Os IDs numéricos de outra API, como 39/140/78/135/61, não valem aqui.)
+# Nomes normalizados (sem espaços nem país entre parênteses), porque a
+# API retorna, por exemplo, "Bundesliga (Alemanha)" e "Serie A (Itália)".
+# IDs oficiais das cinco ligas na página de cobertura da API.
+LEAGUE_IDS_FILTER = {
+    4160026622,  # Premier League (Inglaterra)
+    4212821298,  # La Liga (Espanha)
+    3405541143,  # Serie A (Itália)
+    686337048,   # Bundesliga (Alemanha)
+    3614399544,  # Ligue 1 (França)
+}
 LEAGUE_NAMES_FILTER = {
-    "premier league",
-    "la liga",
+    "premierleague",
+    "laliga",
     "bundesliga",
-    "serie a",
-    "ligue 1",
+    "seriea",
+    "ligue1",
 }
 
 # Regras do 1º Tempo
@@ -45,6 +55,11 @@ HISTORY_FILE = "historico_jogos.json"
 # ele não gasta consultas extras da API.
 FAST_POLL_SECONDS = 60
 MAX_POLLS_PER_RUN = 20
+# O agendamento do GitHub Actions atrasa muito (rodou só a cada ~6h,
+# mesmo com cron de 5 min). Por isso, no workflow o bot fica acordado
+# por BOT_RUNTIME_MINUTES, checando a cada BOT_CYCLE_SECONDS.
+BOT_RUNTIME_MINUTES = float(os.environ.get("BOT_RUNTIME_MINUTES", "0"))
+BOT_CYCLE_SECONDS = int(os.environ.get("BOT_CYCLE_SECONDS", "240"))
 HT_FAST_FROM_MINUTE = 32
 FT_FAST_FROM_MINUTE = 75
 # ================================================
@@ -74,6 +89,11 @@ def send_telegram(text):
     }
     r = requests.post(url, json=payload, timeout=15)
     r.raise_for_status()
+
+
+def normalize_league_name(name):
+    base = str(name).split("(")[0].lower()
+    return "".join(ch for ch in base if ch.isalnum())
 
 
 def pair_from(container, key):
@@ -150,7 +170,8 @@ def check_once(headers, sent_alerts, history):
     for match in fixtures:
         league = match.get("league") or {}
         league_name = league.get("name", "Liga") if isinstance(league, dict) else "Liga"
-        if league_name.strip().lower() not in LEAGUE_NAMES_FILTER:
+        league_id = league.get("id") if isinstance(league, dict) else None
+        if league_id not in LEAGUE_IDS_FILTER and normalize_league_name(league_name) not in LEAGUE_NAMES_FILTER:
             continue
 
         minute = parse_minute(match)
@@ -304,41 +325,45 @@ def run():
     sent_alerts = set(load_json(STATE_FILE, []))
     history = load_json(HISTORY_FILE, {})
     total_alerts = 0
+    deadline = time.time() + BOT_RUNTIME_MINUTES * 60
 
-    for poll in range(1, MAX_POLLS_PER_RUN + 1):
-        try:
-            fixtures_count, checked, alerts_sent, needs_fast_poll = check_once(
-                headers, sent_alerts, history
+    while True:
+        for poll in range(1, MAX_POLLS_PER_RUN + 1):
+            try:
+                fixtures_count, checked, alerts_sent, needs_fast_poll = check_once(
+                    headers, sent_alerts, history
+                )
+            except RateLimited as exc:
+                save_json(STATE_FILE, sorted(sent_alerts))
+                save_json(HISTORY_FILE, history)
+                print(f"[AVISO] {exc}")
+                break
+            except ApiError as exc:
+                save_json(STATE_FILE, sorted(sent_alerts))
+                save_json(HISTORY_FILE, history)
+                print(f"[ERRO API] {exc}")
+                if BOT_RUNTIME_MINUTES <= 0:
+                    sys.exit(1)
+                break
+
+            total_alerts += alerts_sent
+            print(
+                f"[OK] Checagem {poll}: jogos ao vivo: {fixtures_count}, "
+                f"nas janelas: {checked}, alertas enviados: {alerts_sent}"
             )
-        except RateLimited as exc:
-            # Sem consultas sobrando: salva o estado e encerra sem erro.
-            # A próxima execução agendada tenta de novo.
-            save_json(STATE_FILE, sorted(sent_alerts))
-            save_json(HISTORY_FILE, history)
-            print(f"[AVISO] {exc} Encerrando esta execução.")
-            break
-        except ApiError as exc:
-            save_json(STATE_FILE, sorted(sent_alerts))
-            save_json(HISTORY_FILE, history)
-            print(f"[ERRO API] {exc}")
-            sys.exit(1)
+            if not needs_fast_poll or poll == MAX_POLLS_PER_RUN:
+                break
+            print(f"[OK] Jogo em janela: nova checagem em {FAST_POLL_SECONDS}s.")
+            time.sleep(FAST_POLL_SECONDS)
 
-        total_alerts += alerts_sent
-        print(
-            f"[OK] Checagem {poll}: jogos ao vivo: {fixtures_count}, "
-            f"nas janelas: {checked}, alertas enviados: {alerts_sent}"
-        )
-
-        if not needs_fast_poll:
+        remaining = deadline - time.time()
+        if BOT_RUNTIME_MINUTES <= 0 or remaining <= 0:
             break
-        if poll == MAX_POLLS_PER_RUN:
-            print("[OK] Limite de checagens rápidas desta execução atingido.")
-            break
-        print(f"[OK] Jogo em janela de alerta: nova checagem em {FAST_POLL_SECONDS}s.")
-        time.sleep(FAST_POLL_SECONDS)
+        wait = min(BOT_CYCLE_SECONDS, remaining)
+        print(f"[OK] Próximo ciclo em {int(wait)}s.")
+        time.sleep(wait)
 
     print(f"[OK] Ciclo concluído. Alertas enviados no total: {total_alerts}")
-
 
 if __name__ == "__main__":
     run()
