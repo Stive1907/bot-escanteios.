@@ -252,45 +252,39 @@ def check_once(headers, sent_alerts, history):
             hg = goals.get("home") if goals.get("home") is not None else "?"
             ag = goals.get("away") if goals.get("away") is not None else "?"
 
-            poss_line = (
-                f"Posse: {int(h_poss)}% x {int(a_poss)}%\n"
-                if h_poss is not None and a_poss is not None
-                else ""
-            )
-            shots_total_line = (
-                f" (total {h_shots} x {a_shots})"
-                if h_shots is not None and a_shots is not None
-                else ""
-            )
-
+            tempo = "1º tempo" if in_ht else "2º tempo"
+            titulo = "ESCANTEIOS HT" if in_ht else "ESCANTEIOS FT"
+            linhas = [
+                f"🤖 ⛳️ {titulo} ⛳️",
+                "",
+                f"🏟️ {home_name} {hg}-{ag} {away_name}",
+                f"🏆 {league_name}",
+                f"⏱️ {minute}' · {tempo}",
+                "",
+                "🔥 PRESSÃO & DOMÍNIO",
+            ]
+            if h_da is not None and a_da is not None and (h_da + a_da) > 0:
+                sup_h = round(100 * h_da / (h_da + a_da))
+                linhas.append(f"⚖️ Sup.: {sup_h}% x {100 - sup_h}%")
+            if h_poss is not None and a_poss is not None:
+                linhas.append(f"📈 Posse: {int(h_poss)}% x {int(a_poss)}%")
+            linhas.append(f"🥅 No gol: {hs} x {as_}")
+            if h_shots is not None and a_shots is not None:
+                linhas.append(f"👟 Finaliz.: {h_shots} x {a_shots}")
             if h_da is not None and a_da is not None and minute > 0:
-                rate_h = round(h_da / minute, 1)
-                rate_a = round(a_da / minute, 1)
-                da_line = (
-                    f"Ataques perigosos: {int(h_da)} x {int(a_da)} "
-                    f"({rate_h}/min x {rate_a}/min)\n"
+                linhas.append(
+                    f"🚀 Ataques perigosos: {int(h_da)} x {int(a_da)} "
+                    f"({round(h_da / minute, 1)}/min x {round(a_da / minute, 1)}/min)"
                 )
-            else:
-                da_line = ""
-
-            delta_line = (
-                f"Últimos ciclos: +{max(0, delta_corners)} escanteios, "
-                f"+{max(0, int(delta_da))} ataques perigosos, "
-                f"+{max(0, delta_shots)} chutes\n"
-                if has_prev
-                else ""
-            )
-
-            msg = (
-                f"{header}\n\n"
-                f"{home_name} {hg}x{ag} {away_name} · {league_name} · {minute}'\n"
-                f"Escanteios: {total_corners} ({hc}x{ac})\n"
-                f"{poss_line}"
-                f"Chutes ao gol: {hs} x {as_}{shots_total_line}\n"
-                f"{da_line}"
-                f"{delta_line}"
-                f"\nFootball data by 5DollarFootballAPI"
-            )
+            linhas.append(f"⛳ Esc.: {hc} x {ac} (total {total_corners})")
+            if has_prev:
+                linhas.append(
+                    f"⏱️ Últimos ciclos: +{max(0, delta_corners)} esc., "
+                    f"+{max(0, int(delta_da))} ataques perigosos, "
+                    f"+{max(0, delta_shots)} chutes"
+                )
+            linhas += ["", "Football data by 5DollarFootballAPI"]
+            msg = "\n".join(linhas)
 
             try:
                 send_telegram(msg)
